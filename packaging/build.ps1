@@ -32,8 +32,8 @@ try {
     & $Compiler '/Qp' (Join-Path $PSScriptRoot 'YouTube.iss')
     if ($LASTEXITCODE) { throw 'Inno Setup compilation failed.' }
 
-    $setup = 'dist\YouTube-Setup-1.0.0-x64.exe'
-    $zip = 'dist\YouTube-Portable-1.0.0-x64.zip'
+    $setup = 'dist\YouTube-Setup-1.1.0-x64.exe'
+    $zip = 'dist\YouTube-Portable-1.1.0-x64.zip'
     New-Item -ItemType Directory -Force -Path 'target\portable' | Out-Null
     Copy-Item -LiteralPath 'target\release\youtube.exe' -Destination 'target\portable\YouTube.exe'
     Compress-Archive -LiteralPath 'target\portable\YouTube.exe','README.md','THIRD-PARTY-NOTICES.txt','assets\YouTube.ico' -DestinationPath $zip -Force

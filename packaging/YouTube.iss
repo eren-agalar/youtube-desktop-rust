@@ -1,4 +1,4 @@
-#define AppVersion "1.0.0"
+#define AppVersion "1.1.0"
 #define RepoURL "https://github.com/eren-agalar/youtube-desktop-rust"
 
 [Setup]

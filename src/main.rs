@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod player;
+mod tabs;
 mod ui;
 mod web;
 use std::{
@@ -28,34 +29,43 @@ const PLAYER: i32 = 0x1050;
 const ECO: i32 = 0x1060;
 const SLEEP: i32 = 0x1070;
 const EXIT_APP: i32 = 0x1080;
+const MAX_TABS: usize = 64;
+const NEW_TAB: i32 = 0x1090;
+const CLOSE_TAB: i32 = 0x10a0;
+const NEXT_TAB: i32 = 0x10b0;
+const PREV_TAB: i32 = 0x10c0;
+const TABS_CHANGED: u32 = WM_APP + 7;
+const PLAYING: u32 = WM_APP + 8;
 const ECO_TIMER: usize = usize::MAX - 1;
 const WAKE: u32 = WM_APP + 6;
 const QUIT_APP: u32 = WM_APP + 5;
 const POSITION: u32 = WM_APP + 4;
 const SOURCE: u32 = WM_APP + 3;
 const FULL: u32 = WM_APP + 1;
-const OPEN_LINK: u32 = WM_APP + 2;
 
 // WebView2 pumps nested Windows messages while starting. Keep state on this
 // thread and never hold a RefCell borrow while calling Windows or the browser.
 #[derive(Default)]
 struct App {
-    view: RefCell<Option<Rc<WebView>>>,
+    tabs: RefCell<tabs::Tabs>,
     loading: Cell<bool>,
     quit_pending: Cell<bool>,
     hardware: Cell<bool>,
     low_active: Cell<bool>,
     mode: Cell<Option<bool>>,
+    playing: Cell<Option<usize>>,
     sequence: Cell<usize>,
     transition: Cell<Option<(usize, i32)>>,
     previous: RefCell<Option<String>>,
-    pending: RefCell<Option<String>>,
     restore: Cell<Option<WINDOWPLACEMENT>>,
 }
 thread_local! {static APP:App=App::default();}
 impl App {
     fn browser(&self) -> Option<Rc<WebView>> {
-        self.view.borrow().clone()
+        self.tabs.borrow().active().view.clone()
+    }
+    fn active_id(&self) -> usize {
+        self.tabs.borrow().active().id
     }
     fn eco(&self) -> bool {
         !self.hardware.get()
@@ -64,7 +74,7 @@ impl App {
         self.restore.get().is_some()
     }
     fn online(&self) -> bool {
-        self.loading.get() || self.view.borrow().is_some()
+        self.loading.get() || self.browser().is_some()
     }
 }
 fn wide(s: &str) -> Vec<u16> {
@@ -139,8 +149,17 @@ unsafe fn start(hwnd: HWND, a: &App, url: String) {
     a.loading.set(true);
     ui::layout(hwnd, a);
     UpdateWindow(hwnd);
-    let rect = ui::bounds(hwnd);
-    let result = web::create(hwnd, url, rect, a.eco());
+    let rect = ui::bounds(hwnd, a);
+    let shared = a
+        .tabs
+        .borrow()
+        .items
+        .iter()
+        .find_map(|tab| tab.view.clone());
+    let id = a.active_id();
+    a.tabs.borrow_mut().active_mut().url = url.clone();
+    let result = web::create(hwnd, url, rect, a.eco(), id, shared.as_deref());
+    drop(shared);
     a.loading.set(false);
     if a.quit_pending.take() {
         drop(result);
@@ -150,8 +169,8 @@ unsafe fn start(hwnd: HWND, a: &App, url: String) {
     match result {
         Ok(v) => {
             let v = Rc::new(v);
-            a.view.replace(Some(v.clone()));
-            PostMessageW(hwnd, SOURCE, 0, 0);
+            a.tabs.borrow_mut().active_mut().view = Some(v.clone());
+            PostMessageW(hwnd, SOURCE, id, 0);
             ui::layout(hwnd, a);
             if IsIconic(hwnd) == 0 {
                 let _ = v.focus();
@@ -160,7 +179,12 @@ unsafe fn start(hwnd: HWND, a: &App, url: String) {
         Err(e) => {
             ui::layout(hwnd, a);
             message(hwnd,&format!("Could not open YouTube. Check that Microsoft Edge WebView2 is installed and the application folder is writable.\n\n{e}"));
-            PostMessageW(hwnd, QUIT_APP, 0, 0);
+            if a.tabs.borrow().items.len() > 1 {
+                let index = a.tabs.borrow().current;
+                tabs::select(hwnd, a, index, true);
+            } else {
+                PostMessageW(hwnd, QUIT_APP, 0, 0);
+            }
         }
     }
 }
@@ -223,8 +247,14 @@ unsafe fn transition(hwnd: HWND, a: &App, seq: usize, time: u32) {
     a.mode.set(None);
     full_screen(hwnd, a, false);
     ui::update(hwnd, a);
-    a.pending.take();
-    let old = a.view.take();
+    if id == SLEEP || id == ECO {
+        let others = a.tabs.borrow_mut().unload_others();
+        drop(others);
+    }
+    if id != PLAYER || a.playing.get() == Some(a.active_id()) {
+        a.playing.set(None);
+    }
+    let old = a.tabs.borrow_mut().active_mut().view.take();
     drop(old);
     drop(v);
     if let Some(url) = next {
@@ -239,12 +269,48 @@ unsafe fn transition(hwnd: HWND, a: &App, seq: usize, time: u32) {
         ShowWindow(hwnd, SW_MINIMIZE);
     }
 }
+// Only the current tab can take playback from another tab. A late event
+// from a hidden page must not interrupt the new player.
+unsafe fn playing(a: &App, id: usize) {
+    if a.playing.get() == Some(id) || a.tabs.borrow().view(id).is_none() {
+        return;
+    }
+    let pause = if id == a.active_id() {
+        a.playing.replace(Some(id))
+    } else {
+        Some(id)
+    };
+    if let Some(id) = pause {
+        let target = a.tabs.borrow().view(id);
+        if let Some(view) = target {
+            let _ = view.evaluate_script(
+                "document.querySelectorAll('video,audio').forEach(m=>{if(!m.paused)m.pause()})",
+            );
+        }
+    }
+}
+
 unsafe fn action(hwnd: HWND, a: &App, id: i32) {
     if id == EXIT_APP {
         PostMessageW(hwnd, QUIT_APP, 0, 0);
         return;
     }
-    if a.loading.get() {
+    if a.loading.get() || a.transition.get().is_some() || !a.online() {
+        return;
+    }
+    if (NEW_TAB..=PREV_TAB).contains(&id) {
+        let index = match id {
+            NEW_TAB => {
+                if a.tabs.borrow().items.len() >= MAX_TABS {
+                    message(hwnd, "Close a tab before opening another one.");
+                    return;
+                }
+                a.tabs.borrow_mut().add(web::HOME.into(), "YouTube")
+            }
+            CLOSE_TAB => a.tabs.borrow().current,
+            _ => a.tabs.borrow().adjacent(id == PREV_TAB),
+        };
+        tabs::select(hwnd, a, index, id == CLOSE_TAB);
         return;
     }
     if let Some(v) = a.browser() {
@@ -316,7 +382,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let _ = v.focus();
                 }
             }
-            WM_SYSCOMMAND if (BACK..=EXIT_APP).contains(&((wp & 0xfff0) as i32)) => {
+            WM_SYSCOMMAND if (BACK..=PREV_TAB).contains(&((wp & 0xfff0) as i32)) => {
                 PostMessageW(hwnd, WM_COMMAND, wp & 0xfff0, 0);
             }
             WM_COMMAND if (wp >> 16) == 0 => action(hwnd, a, (wp & 0xffff) as i32),
@@ -334,8 +400,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 transition(hwnd, a, wp, 0)
             }
             SOURCE => {
-                if let Some(v) = a.browser() {
-                    let mode = web::last_url(&v)
+                let target = a.tabs.borrow().view(wp);
+                if let Some(v) = target {
+                    let url = web::last_url(&v);
+                    if let Some(tab) = a.tabs.borrow_mut().items.iter_mut().find(|t| t.id == wp) {
+                        tab.url = url.clone().unwrap_or_else(|| web::HOME.into());
+                    }
+                    if wp != a.active_id() {
+                        return 0;
+                    }
+                    let mode = url
                         .filter(|s| player::switch(s).is_some())
                         .map(|s| player::embedded(&s));
                     if a.mode.replace(mode) != mode {
@@ -352,15 +426,23 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
             }
-            OPEN_LINK => {
-                let url = a.pending.take();
-                if let (Some(v), Some(s)) = (a.browser(), url) {
-                    let _ = v.load_url(&s);
-                }
+            TABS_CHANGED => {
+                ui::update(hwnd, a);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
-            FULL if a.browser().is_some() => full_screen(hwnd, a, wp != 0),
+            PLAYING => playing(a, wp),
+            WM_LBUTTONUP | WM_MBUTTONUP => ui::click(
+                hwnd,
+                a,
+                lp as i16 as i32,
+                (lp >> 16) as i16 as i32,
+                msg == WM_MBUTTONUP,
+            ),
+            FULL if a.browser().is_some() && lp as usize == a.active_id() => {
+                full_screen(hwnd, a, wp != 0)
+            }
             WM_ERASEBKGND => return 1,
-            WM_PAINT => ui::paint(hwnd),
+            WM_PAINT => ui::paint(hwnd, a),
             WM_SYSCOMMAND
                 if (wp as u32 & 0xfff0) == SC_CLOSE && GetKeyState(VK_MENU as i32) < 0 =>
             {
@@ -379,7 +461,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if a.loading.get() {
                     a.quit_pending.set(true);
                 } else {
-                    let old = a.view.take();
+                    let old = a.tabs.take();
                     drop(old);
                     DestroyWindow(hwnd);
                 }

@@ -103,10 +103,10 @@ impl HasWindowHandle for Parent {
         }
     }
 }
-pub fn bounds(w: i32, h: i32) -> wry::Rect {
+pub fn bounds(w: i32, h: i32, top: i32) -> wry::Rect {
     wry::Rect {
-        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
-        size: wry::dpi::PhysicalSize::new(w.max(1) as u32, h.max(1) as u32).into(),
+        position: wry::dpi::PhysicalPosition::new(0, top).into(),
+        size: wry::dpi::PhysicalSize::new(w.max(1) as u32, (h - top).max(1) as u32).into(),
     }
 }
 // Wry otherwise inherits the OS display language. Use a dedicated English
@@ -147,33 +147,112 @@ unsafe fn environment(
     status?;
     env.ok_or_else(|| "WebView2 did not create a browser environment.".into())
 }
+// Keep WebView2's normal link menu and insert a native tab command.
+unsafe fn link_menu(v: &WebView, hwnd: HWND, id: usize) -> windows::core::Result<()> {
+    use webview2_com::{
+        take_pwstr, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
+        Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Environment9, ICoreWebView2_11,
+            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        },
+    };
+    use windows::core::{Interface, BOOL, PWSTR};
+    let env = v.environment().cast::<ICoreWebView2Environment9>()?;
+    let core = v.webview().cast::<ICoreWebView2_11>()?;
+    core.add_ContextMenuRequested(
+        &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let target = args.ContextMenuTarget()?;
+            let mut has = BOOL::default();
+            target.HasLinkUri(&mut has)?;
+            if !has.as_bool() {
+                return Ok(());
+            }
+            let mut raw = PWSTR::null();
+            target.LinkUri(&mut raw)?;
+            let link = take_pwstr(raw);
+            if !Url::parse(&link).is_ok_and(|u| youtube(&u)) {
+                return Ok(());
+            }
+            target.HasLinkText(&mut has)?;
+            let title = if has.as_bool() {
+                let mut t = PWSTR::null();
+                target.LinkText(&mut t)?;
+                take_pwstr(t)
+            } else {
+                String::new()
+            };
+            let item = env.CreateContextMenuItem(
+                windows::core::w!("Open link in new tab"),
+                None,
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+            )?;
+            item.add_CustomItemSelected(
+                &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                    tabs::background(hwnd, id, link.clone(), &title);
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+            args.MenuItems()?.InsertValueAtIndex(0, &item)
+        })),
+        &mut 0,
+    )
+}
+
 pub unsafe fn create(
     hwnd: HWND,
     url: String,
     rect: wry::Rect,
     eco: bool,
+    id: usize,
+    shared: Option<&WebView>,
 ) -> Result<WebView, Box<dyn std::error::Error>> {
-    let dir = std::env::current_exe()?
-        .parent()
-        .unwrap()
-        .join("YouTubeData");
-    std::fs::create_dir_all(&dir)?;
+    let env = if let Some(v) = shared {
+        v.environment()
+    } else {
+        let dir = std::env::current_exe()?
+            .parent()
+            .unwrap()
+            .join("YouTubeData");
+        std::fs::create_dir_all(&dir)?;
+        environment(&dir, eco)?
+    };
     let v = WebViewBuilder::new()
-        .with_environment(environment(&dir, eco)?)
+        .with_environment(env)
         .with_bounds(rect)
         .with_theme(Theme::Dark)
         .with_background_color((15, 15, 15, 255))
         .with_devtools(false)
         .with_general_autofill_enabled(false)
         .with_navigation_handler(|s| allowed(&s))
+        .with_initialization_script(include_str!("tabs.js"))
+        .with_ipc_handler(move |request| {
+            if !Url::parse(&request.uri().to_string()).is_ok_and(|u| youtube(&u)) {
+                return;
+            }
+            let body = request.body();
+            if body == "playing" {
+                PostMessageW(hwnd, PLAYING, id, 0);
+            } else if let Some((link, title)) = body.split_once('\n') {
+                if link.len() <= 8192 && Url::parse(link).is_ok_and(|u| youtube(&u)) {
+                    tabs::background(hwnd, id, link.into(), title);
+                }
+            }
+        })
+        .with_document_title_changed_handler(move |title| {
+            APP.with(|a| a.tabs.borrow_mut().title(id, &title));
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        })
         .with_new_window_req_handler(move |s, _| {
             if allowed(&s) {
-                APP.with(|a| a.pending.replace(Some(s)));
-                PostMessageW(hwnd, OPEN_LINK, 0, 0);
+                tabs::background(hwnd, id, s, "YouTube");
             }
             NewWindowResponse::Deny
         })
         .build_as_child(&Parent(hwnd))?;
+    // Older runtimes still support middle-click and Ctrl+click.
+    let _ = link_menu(&v, hwnd, id);
     let mut token = 0;
     // Apply the app identity at request time, including retries and history navigation.
     let core = v.webview();
@@ -195,7 +274,7 @@ pub unsafe fn create(
     )?;
     v.webview().add_SourceChanged(
         &webview2_com::SourceChangedEventHandler::create(Box::new(move |_, _| {
-            PostMessageW(hwnd, SOURCE, 0, 0);
+            PostMessageW(hwnd, SOURCE, id, 0);
             Ok(())
         })),
         &mut token,
@@ -205,7 +284,7 @@ pub unsafe fn create(
             if let Some(core) = sender {
                 let mut full = windows::core::BOOL::default();
                 core.ContainsFullScreenElement(&mut full)?;
-                PostMessageW(hwnd, FULL, full.as_bool() as usize, 0);
+                PostMessageW(hwnd, FULL, full.as_bool() as usize, id as isize);
             }
             Ok(())
         })),
@@ -218,6 +297,22 @@ pub unsafe fn create(
                 let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
                 args.KeyEventKind(&mut kind)?;
                 args.VirtualKey(&mut key)?;
+                if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && GetKeyState(VK_CONTROL as i32) < 0
+                    && GetKeyState(VK_MENU as i32) >= 0
+                {
+                    let command = match key as u16 {
+                        VK_T => NEW_TAB,
+                        VK_W => CLOSE_TAB,
+                        VK_TAB if GetKeyState(VK_SHIFT as i32) < 0 => PREV_TAB,
+                        VK_TAB => NEXT_TAB,
+                        _ => 0,
+                    };
+                    if command != 0 {
+                        args.SetHandled(true)?;
+                        PostMessageW(hwnd, WM_COMMAND, command as usize, 0);
+                    }
+                }
                 if kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
                     && key == VK_F4 as u32
                     && GetKeyState(VK_MENU as i32) < 0

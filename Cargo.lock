@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "youtube"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "embed-resource",
  "raw-window-handle",
