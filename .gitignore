@@ -1,0 +1,17 @@
+/target/
+/dist/
+/tmp/
+/YouTubeData/
+**/YouTubeData/
+*.exe
+*.zip
+*.pdb
+*.log
+*.csv
+.env
+.env.*
+*.pfx
+*.key
+*.pem
+.vs/
+.idea/

@@ -1,0 +1,25 @@
+[package]
+name = "youtube"
+version = "1.0.0"
+edition = "2021"
+description = "Unofficial YouTube desktop client for Windows"
+repository = "https://github.com/eren-agalar/youtube-desktop-rust"
+publish = false
+
+[dependencies]
+raw-window-handle = "0.6.2"
+url = "2.5.9"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+webview2-com = "0.39.1"
+windows = "0.62.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization","Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_System_LibraryLoader","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse","Win32_UI_HiDpi","Win32_System_Com"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = "thin"
+panic = "abort"
+codegen-units = 1
